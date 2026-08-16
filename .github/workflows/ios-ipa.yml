@@ -1,0 +1,135 @@
+name: Manual iOS IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-ipa-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate the iOS project
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -a
+          source apps/mobile/.env.production
+          set +a
+          export APP_ENV=production
+          export CI=1
+          pnpm -C apps/mobile exec expo prebuild --platform ios --clean
+
+      - name: Build unsigned device app
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -a
+          source apps/mobile/.env.production
+          set +a
+          export APP_ENV=production
+
+          workspaces=(apps/mobile/ios/*.xcworkspace)
+          if (( ${#workspaces[@]} != 1 )) || [[ ! -d "${workspaces[0]}" ]]; then
+            echo "::error::Expected exactly one generated iOS workspace."
+            exit 1
+          fi
+          workspace="${workspaces[0]}"
+
+          scheme="$(xcodebuild -list -json -workspace "$workspace" | python3 -c '
+          import json
+          import sys
+
+          workspaces = json.load(sys.stdin).get("workspace", {})
+          schemes = workspaces.get("schemes", [])
+          if len(schemes) != 1:
+              raise SystemExit(f"expected exactly one workspace scheme, found {len(schemes)}")
+          print(schemes[0])
+          ')"
+          if [[ -z "$scheme" ]]; then
+            echo "::error::Could not determine the generated iOS scheme."
+            exit 1
+          fi
+
+          derived_data="$RUNNER_TEMP/ios-derived-data"
+          xcodebuild \
+            -workspace "$workspace" \
+            -scheme "$scheme" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$derived_data" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            build
+
+          products_dir="$derived_data/Build/Products/Release-iphoneos"
+          apps=("$products_dir"/*.app)
+          if (( ${#apps[@]} != 1 )) || [[ ! -d "${apps[0]}" ]]; then
+            echo "::error::Expected exactly one device .app in the Xcode build output."
+            exit 1
+          fi
+
+          ipa_root="$RUNNER_TEMP/ipa"
+          mkdir -p "$ipa_root/Payload"
+          /usr/bin/ditto "${apps[0]}" "$ipa_root/Payload/$(basename "${apps[0]}")"
+          /usr/bin/ditto -c -k --keepParent \
+            "$ipa_root/Payload" "$RUNNER_TEMP/Multica.ipa"
+
+      - name: Verify IPA structure
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/Multica.ipa" <<'PY'
+          import sys
+          import zipfile
+
+          archive_path = sys.argv[1]
+          with zipfile.ZipFile(archive_path) as archive:
+              names = archive.namelist()
+
+          app_names = {
+              parts[1]
+              for name in names
+              if (parts := name.split("/"))
+              and len(parts) > 2
+              and parts[0] == "Payload"
+              and parts[1].endswith(".app")
+          }
+          if len(app_names) != 1 or any(
+              not name.startswith("Payload/") for name in names
+          ):
+              raise SystemExit("IPA must contain exactly one app under Payload/")
+
+          print(f"Verified unsigned IPA structure: Payload/{next(iter(app_names))}")
+          PY
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: multica-ios-ipa
+          path: ${{ runner.temp }}/Multica.ipa
+          if-no-files-found: error
+          retention-days: 1
